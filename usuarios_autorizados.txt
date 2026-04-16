@@ -1,3 +1,5 @@
 # IDs do Telegram dos usuários autorizados (um por linha)
 # Exemplo: 123456789
 8776503920
+8337283768
+5522190945
