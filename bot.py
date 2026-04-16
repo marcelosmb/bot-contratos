@@ -50,6 +50,72 @@ USUARIOS_AUTORIZADOS: set = set()
     CONFIRMAR,
 ) = range(17)
 
+# ── /voltar: dica e mapeamento de perguntas anteriores ────────────────────────
+_DICA = "\n\n_✏️ Para corrigir a resposta anterior, digite /voltar_"
+
+# Mapeia estado_esperado → (estado_anterior, texto_a_reperguntar)
+# None em texto_a_reperguntar = tratamento especial (teclado inline)
+_PERGUNTAS = {
+    CLIENTE_NOME: (
+        MODO_EMPRESA,
+        None,  # volta para seleção de empresa (inline)
+    ),
+    CLIENTE_ENDERECO: (
+        CLIENTE_NOME,
+        f"📝 *Nome / Razão Social do cliente:*{_DICA}",
+    ),
+    CLIENTE_NUMERO: (
+        CLIENTE_ENDERECO,
+        f"📍 *Logradouro* (rua, avenida, etc.):{_DICA}",
+    ),
+    CLIENTE_BAIRRO: (
+        CLIENTE_NUMERO,
+        f"🔢 *Número:*{_DICA}",
+    ),
+    CLIENTE_CEP: (
+        CLIENTE_BAIRRO,
+        f"🏘️ *Bairro:*{_DICA}",
+    ),
+    CLIENTE_CIDADE: (
+        CLIENTE_CEP,
+        f"📮 *CEP* (apenas números ou com traço):{_DICA}",
+    ),
+    CLIENTE_ESTADO: (
+        CLIENTE_CIDADE,
+        f"🏙️ *Cidade:*{_DICA}",
+    ),
+    CLIENTE_DOC: (
+        CLIENTE_ESTADO,
+        f"🗺️ *Estado* (sigla, ex: SP):{_DICA}",
+    ),
+    DESCRICAO: (
+        CLIENTE_DOC,
+        f"🪪 *CPF ou CNPJ do cliente:*{_DICA}",
+    ),
+    VALOR: (
+        DESCRICAO,
+        f"📣 *Descrição dos serviços de publicidade*\n\n"
+        f"Descreva o que será veiculado (programas, horários, formatos, etc.):{_DICA}",
+    ),
+    CONDICOES: (
+        VALOR,
+        f"💰 *Valor total do contrato* (ex: 3.500,00):{_DICA}",
+    ),
+    DATA_TERMINO: (
+        CONDICOES,
+        f"🗓️ *Condições de pagamento*\n\n"
+        f"Ex: 3 parcelas mensais de R$ 1.166,67, vencendo todo dia 10:{_DICA}",
+    ),
+    DATA_ASSINATURA: (
+        DATA_TERMINO,
+        f"📅 *Data de término do contrato*\n\nEx: 31 de dezembro de 2026:{_DICA}",
+    ),
+    CONFIRMAR: (
+        DATA_ASSINATURA,
+        None,  # volta para data de assinatura (texto especial)
+    ),
+}
+
 # ── Dados das empresas ─────────────────────────────────────────────────────────
 EMPRESAS = {
     "1": {
@@ -84,7 +150,6 @@ EMPRESAS = {
     },
 }
 
-# Rótulos curtos para os botões
 _ROTULOS = {
     "1": "Rádio Barretos — JP News / Colina FM",
     "2": "Rádio Independente — Band / Rede Vida",
@@ -102,10 +167,10 @@ def _kb_modo():
     ])
 
 
-def _kb_empresas(excluir: set = None, prefix: str = "emp"):
+def _kb_empresas(excluir: set = None):
     excluir = excluir or set()
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(_ROTULOS[k], callback_data=f"{prefix}_{k}")]
+        [InlineKeyboardButton(_ROTULOS[k], callback_data=f"emp_{k}")]
         for k in EMPRESAS if k not in excluir
     ])
 
@@ -137,7 +202,7 @@ def _carregar_autorizados() -> set:
                     ids.add(int(line))
         logger.info(f"{len(ids)} usuário(s) autorizado(s) carregado(s).")
     except FileNotFoundError:
-        logger.warning(f"Arquivo {AUTH_FILE} não encontrado. Nenhum usuário autorizado.")
+        logger.warning(f"Arquivo {AUTH_FILE} não encontrado.")
     return ids
 
 
@@ -150,7 +215,6 @@ def _data_hoje() -> str:
 
 # ── Autorização ────────────────────────────────────────────────────────────────
 async def verificar_autorizacao(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Bloqueia updates de usuários não autorizados antes de todos os outros handlers."""
     user = update.effective_user
     if user is None:
         raise ApplicationHandlerStop
@@ -191,15 +255,63 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ── /novo ──────────────────────────────────────────────────────────────────────
+# ── /novo e /novocontrato ──────────────────────────────────────────────────────
 async def novo_contrato(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.message.reply_text(
-        "📋 *Novo Contrato*\n\nO contrato envolve quantas empresas do grupo?",
+        "📋 *Novo Contrato*\n\n"
+        "O contrato envolve quantas empresas do grupo?",
         parse_mode="Markdown",
         reply_markup=_kb_modo(),
     )
     return MODO_EMPRESA
+
+
+# ── /voltar e /corrigir ────────────────────────────────────────────────────────
+async def voltar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    estado_esperado = context.user_data.get("estado_esperado")
+
+    if estado_esperado not in _PERGUNTAS:
+        await update.message.reply_text(
+            "Não há nada para corrigir. Use /novo para iniciar um contrato."
+        )
+        return ConversationHandler.END
+
+    estado_anterior, pergunta = _PERGUNTAS[estado_esperado]
+
+    # Voltando para seleção de empresa (estados com teclado inline)
+    if estado_anterior == MODO_EMPRESA:
+        context.user_data.pop("empresas", None)
+        context.user_data.pop("empresas_keys", None)
+        context.user_data.pop("modo_multi", None)
+        context.user_data["estado_esperado"] = MODO_EMPRESA
+        await update.message.reply_text(
+            "↩️ *Voltando à seleção de empresa...*\n\n"
+            "O contrato envolve quantas empresas do grupo?",
+            parse_mode="Markdown",
+            reply_markup=_kb_modo(),
+        )
+        return MODO_EMPRESA
+
+    # Voltando para data de assinatura (caso especial saindo de CONFIRMAR)
+    if estado_esperado == CONFIRMAR:
+        hoje = _data_hoje()
+        context.user_data["estado_esperado"] = CONFIRMAR
+        await update.message.reply_text(
+            f"↩️ *Corrigindo data de assinatura...*\n\n"
+            f"✍️ *Data de assinatura*\n\n"
+            f"Digite a data ou pressione Enter para usar hoje ({hoje}):{_DICA}",
+            parse_mode="Markdown",
+        )
+        return DATA_ASSINATURA
+
+    # Caso geral: re-pergunta o campo anterior
+    context.user_data["estado_esperado"] = estado_anterior
+    await update.message.reply_text(
+        f"↩️ *Corrigindo...*\n\n{pergunta}",
+        parse_mode="Markdown",
+    )
+    return estado_anterior
 
 
 # ── Seleção de empresas (inline) ───────────────────────────────────────────────
@@ -210,9 +322,7 @@ async def receber_modo_empresa(update: Update, context: ContextTypes.DEFAULT_TYP
     modo_multi = query.data == "modo_m"
     context.user_data["modo_multi"] = modo_multi
 
-    prompt = (
-        "Selecione a *primeira* empresa:" if modo_multi else "Selecione a empresa:"
-    )
+    prompt = "Selecione a *primeira* empresa:" if modo_multi else "Selecione a empresa:"
     await query.edit_message_text(
         prompt, parse_mode="Markdown", reply_markup=_kb_empresas()
     )
@@ -228,13 +338,14 @@ async def receber_empresa(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not modo_multi:
         context.user_data["empresas"] = [EMPRESAS[k]]
+        context.user_data["estado_esperado"] = CLIENTE_NOME
         await query.edit_message_text(
-            f"✅ *{EMPRESAS[k]['razao_social']}*\n\n📝 Nome / Razão Social do cliente:",
+            f"✅ *{EMPRESAS[k]['razao_social']}*\n\n"
+            f"📝 *Nome / Razão Social do cliente:*{_DICA}",
             parse_mode="Markdown",
         )
         return CLIENTE_NOME
 
-    # Modo multi: primeira empresa selecionada
     selecionadas = {k}
     context.user_data["empresas_keys"] = selecionadas
     nomes = "\n".join(f"• {_ROTULOS[x]}" for x in sorted(selecionadas))
@@ -255,8 +366,10 @@ async def receber_mais_empresas(update: Update, context: ContextTypes.DEFAULT_TY
     if query.data == "mais_ok":
         context.user_data["empresas"] = [EMPRESAS[k] for k in sorted(selecionadas)]
         nomes = "\n".join(f"• {_ROTULOS[x]}" for x in sorted(selecionadas))
+        context.user_data["estado_esperado"] = CLIENTE_NOME
         await query.edit_message_text(
-            f"✅ *Empresas confirmadas:*\n{nomes}\n\n📝 Nome / Razão Social do cliente:",
+            f"✅ *Empresas confirmadas:*\n{nomes}\n\n"
+            f"📝 *Nome / Razão Social do cliente:*{_DICA}",
             parse_mode="Markdown",
         )
         return CLIENTE_NOME
@@ -270,11 +383,12 @@ async def receber_mais_empresas(update: Update, context: ContextTypes.DEFAULT_TY
     context.user_data["empresas_keys"] = selecionadas
     nomes = "\n".join(f"• {_ROTULOS[x]}" for x in sorted(selecionadas))
 
-    # Se todas foram selecionadas, avança direto
     if len(selecionadas) == len(EMPRESAS):
         context.user_data["empresas"] = [EMPRESAS[x] for x in sorted(selecionadas)]
+        context.user_data["estado_esperado"] = CLIENTE_NOME
         await query.edit_message_text(
-            f"✅ *Todas as empresas selecionadas:*\n{nomes}\n\n📝 Nome / Razão Social do cliente:",
+            f"✅ *Todas as empresas selecionadas:*\n{nomes}\n\n"
+            f"📝 *Nome / Razão Social do cliente:*{_DICA}",
             parse_mode="Markdown",
         )
         return CLIENTE_NOME
@@ -287,72 +401,91 @@ async def receber_mais_empresas(update: Update, context: ContextTypes.DEFAULT_TY
     return MAIS_EMPRESAS
 
 
-# ── Coleta de dados do cliente (texto livre) ───────────────────────────────────
+# ── Coleta de dados do cliente ─────────────────────────────────────────────────
 async def receber_cliente_nome(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.setdefault("cliente", {})["nome"] = update.message.text.strip()
-    await update.message.reply_text("📍 *Logradouro* (rua, avenida, etc.):", parse_mode="Markdown")
+    context.user_data["estado_esperado"] = CLIENTE_ENDERECO
+    await update.message.reply_text(
+        f"📍 *Logradouro* (rua, avenida, etc.):{_DICA}", parse_mode="Markdown"
+    )
     return CLIENTE_ENDERECO
 
 
 async def receber_cliente_endereco(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["cliente"]["endereco"] = update.message.text.strip()
-    await update.message.reply_text("🔢 *Número:*", parse_mode="Markdown")
+    context.user_data["estado_esperado"] = CLIENTE_NUMERO
+    await update.message.reply_text(f"🔢 *Número:*{_DICA}", parse_mode="Markdown")
     return CLIENTE_NUMERO
 
 
 async def receber_cliente_numero(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["cliente"]["numero"] = update.message.text.strip()
-    await update.message.reply_text("🏘️ *Bairro:*", parse_mode="Markdown")
+    context.user_data["estado_esperado"] = CLIENTE_BAIRRO
+    await update.message.reply_text(f"🏘️ *Bairro:*{_DICA}", parse_mode="Markdown")
     return CLIENTE_BAIRRO
 
 
 async def receber_cliente_bairro(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["cliente"]["bairro"] = update.message.text.strip()
-    await update.message.reply_text("📮 *CEP* (apenas números ou com traço):", parse_mode="Markdown")
+    context.user_data["estado_esperado"] = CLIENTE_CEP
+    await update.message.reply_text(
+        f"📮 *CEP* (apenas números ou com traço):{_DICA}", parse_mode="Markdown"
+    )
     return CLIENTE_CEP
 
 
 async def receber_cliente_cep(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["cliente"]["cep"] = update.message.text.strip()
-    await update.message.reply_text("🏙️ *Cidade:*", parse_mode="Markdown")
+    context.user_data["estado_esperado"] = CLIENTE_CIDADE
+    await update.message.reply_text(f"🏙️ *Cidade:*{_DICA}", parse_mode="Markdown")
     return CLIENTE_CIDADE
 
 
 async def receber_cliente_cidade(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["cliente"]["cidade"] = update.message.text.strip()
-    await update.message.reply_text("🗺️ *Estado* (sigla, ex: SP):", parse_mode="Markdown")
+    context.user_data["estado_esperado"] = CLIENTE_ESTADO
+    await update.message.reply_text(
+        f"🗺️ *Estado* (sigla, ex: SP):{_DICA}", parse_mode="Markdown"
+    )
     return CLIENTE_ESTADO
 
 
 async def receber_cliente_estado(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["cliente"]["estado"] = update.message.text.strip().upper()
-    await update.message.reply_text("🪪 *CPF ou CNPJ do cliente:*", parse_mode="Markdown")
+    context.user_data["estado_esperado"] = CLIENTE_DOC
+    await update.message.reply_text(
+        f"🪪 *CPF ou CNPJ do cliente:*{_DICA}", parse_mode="Markdown"
+    )
     return CLIENTE_DOC
 
 
 async def receber_cliente_doc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["cliente"]["doc"] = update.message.text.strip()
+    context.user_data["estado_esperado"] = DESCRICAO
     await update.message.reply_text(
-        "📣 *Descrição dos serviços de publicidade*\n\n"
-        "Descreva o que será veiculado (programas, horários, formatos, etc.):",
+        f"📣 *Descrição dos serviços de publicidade*\n\n"
+        f"Descreva o que será veiculado (programas, horários, formatos, etc.):{_DICA}",
         parse_mode="Markdown",
     )
     return DESCRICAO
 
 
-# ── Coleta de dados do contrato (texto livre) ──────────────────────────────────
+# ── Coleta de dados do contrato ────────────────────────────────────────────────
 async def receber_descricao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.setdefault("contrato", {})["descricao"] = update.message.text.strip()
+    context.user_data["estado_esperado"] = VALOR
     await update.message.reply_text(
-        "💰 *Valor total do contrato* (ex: 3.500,00):", parse_mode="Markdown"
+        f"💰 *Valor total do contrato* (ex: 3.500,00):{_DICA}", parse_mode="Markdown"
     )
     return VALOR
 
 
 async def receber_valor(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["contrato"]["valor"] = update.message.text.strip()
+    context.user_data["estado_esperado"] = CONDICOES
     await update.message.reply_text(
-        "🗓️ *Condições de pagamento*\n\nEx: 3 parcelas mensais de R$ 1.166,67, vencendo todo dia 10:",
+        f"🗓️ *Condições de pagamento*\n\n"
+        f"Ex: 3 parcelas mensais de R$ 1.166,67, vencendo todo dia 10:{_DICA}",
         parse_mode="Markdown",
     )
     return CONDICOES
@@ -360,8 +493,9 @@ async def receber_valor(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def receber_condicoes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["contrato"]["condicoes"] = update.message.text.strip()
+    context.user_data["estado_esperado"] = DATA_TERMINO
     await update.message.reply_text(
-        "📅 *Data de término do contrato*\n\nEx: 31 de dezembro de 2026:",
+        f"📅 *Data de término do contrato*\n\nEx: 31 de dezembro de 2026:{_DICA}",
         parse_mode="Markdown",
     )
     return DATA_TERMINO
@@ -370,8 +504,10 @@ async def receber_condicoes(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def receber_data_termino(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["contrato"]["data_termino"] = update.message.text.strip()
     hoje = _data_hoje()
+    context.user_data["estado_esperado"] = DATA_ASSINATURA
     await update.message.reply_text(
-        f"✍️ *Data de assinatura*\n\nDigite a data ou pressione Enter para usar hoje ({hoje}):",
+        f"✍️ *Data de assinatura*\n\n"
+        f"Digite a data ou pressione Enter para usar hoje ({hoje}):{_DICA}",
         parse_mode="Markdown",
     )
     return DATA_ASSINATURA
@@ -380,6 +516,7 @@ async def receber_data_termino(update: Update, context: ContextTypes.DEFAULT_TYP
 async def receber_data_assinatura(update: Update, context: ContextTypes.DEFAULT_TYPE):
     texto = update.message.text.strip()
     context.user_data["contrato"]["data_assinatura"] = texto if texto else _data_hoje()
+    context.user_data["estado_esperado"] = CONFIRMAR
 
     emps = context.user_data["empresas"]
     cli = context.user_data["cliente"]
@@ -401,10 +538,12 @@ async def receber_data_assinatura(update: Update, context: ContextTypes.DEFAULT_
         f"💳 *Pagamento:* {con['condicoes']}\n\n"
         f"📅 *Vigência até:* {con['data_termino']}\n"
         f"✍️ *Assinatura:* {con['data_assinatura']}\n\n"
-        "Deseja gerar o contrato?"
+        "Deseja gerar o contrato?\n\n"
+        "_/voltar para corrigir a data de assinatura_"
     )
-    await update.message.reply_text(resumo, parse_mode="Markdown",
-                                    reply_markup=_kb_confirmar())
+    await update.message.reply_text(
+        resumo, parse_mode="Markdown", reply_markup=_kb_confirmar()
+    )
     return CONFIRMAR
 
 
@@ -414,7 +553,9 @@ async def confirmar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
 
     if query.data == "conf_n":
-        await query.edit_message_text("❌ Contrato cancelado. Use /novo para começar novamente.")
+        await query.edit_message_text(
+            "❌ Contrato cancelado. Use /novo para começar novamente."
+        )
         context.user_data.clear()
         return ConversationHandler.END
 
@@ -488,7 +629,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
 
     conv = ConversationHandler(
-        entry_points=[CommandHandler("novo", novo_contrato)],
+        # /novo e /novocontrato iniciam o fluxo — a PRIMEIRA pergunta é sempre a quantidade de empresas
+        entry_points=[CommandHandler(["novo", "novocontrato"], novo_contrato)],
         per_message=False,
         states={
             MODO_EMPRESA:     [CallbackQueryHandler(receber_modo_empresa, pattern="^modo_")],
@@ -509,7 +651,10 @@ def main():
             DATA_ASSINATURA:  [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_data_assinatura)],
             CONFIRMAR:        [CallbackQueryHandler(confirmar, pattern="^conf_")],
         },
-        fallbacks=[CommandHandler("cancelar", cancelar)],
+        fallbacks=[
+            CommandHandler(["voltar", "corrigir"], voltar),
+            CommandHandler("cancelar", cancelar),
+        ],
         allow_reentry=True,
     )
 
