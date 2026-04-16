@@ -1,0 +1,4 @@
+.env
+contratos_gerados/
+__pycache__/
+*.pyc
