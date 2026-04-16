@@ -2,10 +2,11 @@ import os
 import logging
 import tempfile
 from datetime import datetime
-from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
     ConversationHandler,
@@ -83,13 +84,46 @@ EMPRESAS = {
     },
 }
 
-_MENU_EMPRESAS = (
-    "1 — Rádio Barretos (Jovem Pan News / Colina FM)\n"
-    "2 — Rádio Independente (Band FM / Rede Vida / Independente O Diário)\n"
-    "3 — Sistema Barretense (Jovem Pan FM Barretos)\n"
-    "4 — Jornal O Diário de Barretos\n"
-    "5 — Em Vista Outdoor"
-)
+# Rótulos curtos para os botões
+_ROTULOS = {
+    "1": "Rádio Barretos — JP News / Colina FM",
+    "2": "Rádio Independente — Band / Rede Vida",
+    "3": "Sistema Barretense — JP FM",
+    "4": "Jornal O Diário de Barretos",
+    "5": "Em Vista Outdoor",
+}
+
+
+# ── Teclados inline ────────────────────────────────────────────────────────────
+def _kb_modo():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("1 empresa", callback_data="modo_s")],
+        [InlineKeyboardButton("2 ou mais empresas", callback_data="modo_m")],
+    ])
+
+
+def _kb_empresas(excluir: set = None, prefix: str = "emp"):
+    excluir = excluir or set()
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(_ROTULOS[k], callback_data=f"{prefix}_{k}")]
+        for k in EMPRESAS if k not in excluir
+    ])
+
+
+def _kb_multi_empresas(selecionadas: set):
+    botoes = [
+        [InlineKeyboardButton(_ROTULOS[k], callback_data=f"mais_{k}")]
+        for k in EMPRESAS if k not in selecionadas
+    ]
+    botoes.append([InlineKeyboardButton("✅ Concluir seleção", callback_data="mais_ok")])
+    return InlineKeyboardMarkup(botoes)
+
+
+def _kb_confirmar():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Confirmar", callback_data="conf_s"),
+        InlineKeyboardButton("❌ Cancelar", callback_data="conf_n"),
+    ]])
 
 
 # ── Utilitários ────────────────────────────────────────────────────────────────
@@ -114,51 +148,21 @@ def _data_hoje() -> str:
     return f"{hoje.day} de {meses[hoje.month]} de {hoje.year}"
 
 
-def _teclado_modo():
-    return ReplyKeyboardMarkup(
-        [["Uma empresa", "Mais de uma empresa"]],
-        one_time_keyboard=True,
-        resize_keyboard=True,
-    )
-
-
-def _teclado_empresas(excluir: set = None):
-    excluir = excluir or set()
-    disponiveis = [k for k in EMPRESAS if k not in excluir]
-    linhas = [disponiveis[i:i+3] for i in range(0, len(disponiveis), 3)]
-    return ReplyKeyboardMarkup(linhas, one_time_keyboard=True, resize_keyboard=True)
-
-
-def _teclado_multi_empresas(selecionadas: set):
-    disponiveis = [k for k in EMPRESAS if k not in selecionadas]
-    linhas = [disponiveis[i:i+3] for i in range(0, len(disponiveis), 3)]
-    linhas.append(["✅ Concluir seleção"])
-    return ReplyKeyboardMarkup(linhas, one_time_keyboard=True, resize_keyboard=True)
-
-
-def _teclado_sim_nao():
-    return ReplyKeyboardMarkup(
-        [["✅ Confirmar", "❌ Cancelar"]],
-        one_time_keyboard=True,
-        resize_keyboard=True,
-    )
-
-
 # ── Autorização ────────────────────────────────────────────────────────────────
 async def verificar_autorizacao(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Bloqueia qualquer update de usuários não autorizados antes de todos os outros handlers."""
+    """Bloqueia updates de usuários não autorizados antes de todos os outros handlers."""
     user = update.effective_user
     if user is None:
         raise ApplicationHandlerStop
 
-    # /meuid é aberto a todos — qualquer um pode descobrir seu ID
-    msg = update.effective_message
-    if msg and msg.text:
-        cmd = msg.text.strip().split()[0].split("@")[0]
+    # /meuid é aberto a todos
+    if update.message and update.message.text:
+        cmd = update.message.text.strip().split()[0].split("@")[0]
         if cmd == "/meuid":
             return
 
     if user.id not in USUARIOS_AUTORIZADOS:
+        msg = update.effective_message
         if msg:
             await msg.reply_text(
                 "Acesso não autorizado. Entre em contato com o administrador."
@@ -191,122 +195,99 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def novo_contrato(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.message.reply_text(
-        "📋 *Novo Contrato*\n\n"
-        "O contrato envolve quantas empresas do grupo?",
+        "📋 *Novo Contrato*\n\nO contrato envolve quantas empresas do grupo?",
         parse_mode="Markdown",
-        reply_markup=_teclado_modo(),
+        reply_markup=_kb_modo(),
     )
     return MODO_EMPRESA
 
 
+# ── Seleção de empresas (inline) ───────────────────────────────────────────────
 async def receber_modo_empresa(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    texto = update.message.text.strip().lower()
+    query = update.callback_query
+    await query.answer()
 
-    if "mais" in texto:
-        context.user_data["modo_multi"] = True
-        prompt = "Selecione a *primeira* empresa:\n\n" + _MENU_EMPRESAS
-    elif "uma" in texto:
-        context.user_data["modo_multi"] = False
-        prompt = "Selecione a empresa:\n\n" + _MENU_EMPRESAS
-    else:
-        await update.message.reply_text(
-            "Por favor, escolha uma das opções.", reply_markup=_teclado_modo()
-        )
-        return MODO_EMPRESA
+    modo_multi = query.data == "modo_m"
+    context.user_data["modo_multi"] = modo_multi
 
-    await update.message.reply_text(prompt, parse_mode="Markdown",
-                                    reply_markup=_teclado_empresas())
+    prompt = (
+        "Selecione a *primeira* empresa:" if modo_multi else "Selecione a empresa:"
+    )
+    await query.edit_message_text(
+        prompt, parse_mode="Markdown", reply_markup=_kb_empresas()
+    )
     return EMPRESA
 
 
 async def receber_empresa(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    escolha = update.message.text.strip()
+    query = update.callback_query
+    await query.answer()
+
+    k = query.data.split("_")[1]
     modo_multi = context.user_data.get("modo_multi", False)
 
-    if escolha not in EMPRESAS:
-        await update.message.reply_text(
-            "Por favor, escolha uma opção válida (1 a 5).",
-            reply_markup=_teclado_empresas(),
-        )
-        return EMPRESA
-
     if not modo_multi:
-        context.user_data["empresas"] = [EMPRESAS[escolha]]
-        await update.message.reply_text(
-            f"✅ Empresa: *{EMPRESAS[escolha]['razao_social']}*\n\n"
-            "📝 *Nome / Razão Social do cliente:*",
+        context.user_data["empresas"] = [EMPRESAS[k]]
+        await query.edit_message_text(
+            f"✅ *{EMPRESAS[k]['razao_social']}*\n\n📝 Nome / Razão Social do cliente:",
             parse_mode="Markdown",
-            reply_markup=ReplyKeyboardRemove(),
         )
         return CLIENTE_NOME
 
-    # Modo multi: primeira seleção → vai para MAIS_EMPRESAS
-    selecionadas = {escolha}
+    # Modo multi: primeira empresa selecionada
+    selecionadas = {k}
     context.user_data["empresas_keys"] = selecionadas
-    nome = EMPRESAS[escolha]["razao_social"]
-    await update.message.reply_text(
-        f"✅ *Selecionadas:*\n• {nome}\n\n"
-        "Adicione outra empresa ou conclua a seleção:",
+    nomes = "\n".join(f"• {_ROTULOS[x]}" for x in sorted(selecionadas))
+    await query.edit_message_text(
+        f"✅ *Selecionadas:*\n{nomes}\n\nAdicione outra empresa ou conclua:",
         parse_mode="Markdown",
-        reply_markup=_teclado_multi_empresas(selecionadas),
+        reply_markup=_kb_multi_empresas(selecionadas),
     )
     return MAIS_EMPRESAS
 
 
 async def receber_mais_empresas(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    texto = update.message.text.strip()
+    query = update.callback_query
+    await query.answer()
+
     selecionadas: set = context.user_data.get("empresas_keys", set())
 
-    if texto == "✅ Concluir seleção":
+    if query.data == "mais_ok":
         context.user_data["empresas"] = [EMPRESAS[k] for k in sorted(selecionadas)]
-        nomes = "\n".join(f"• {EMPRESAS[k]['razao_social']}" for k in sorted(selecionadas))
-        await update.message.reply_text(
-            f"✅ *Empresas confirmadas:*\n{nomes}\n\n"
-            "📝 *Nome / Razão Social do cliente:*",
+        nomes = "\n".join(f"• {_ROTULOS[x]}" for x in sorted(selecionadas))
+        await query.edit_message_text(
+            f"✅ *Empresas confirmadas:*\n{nomes}\n\n📝 Nome / Razão Social do cliente:",
             parse_mode="Markdown",
-            reply_markup=ReplyKeyboardRemove(),
         )
         return CLIENTE_NOME
 
-    if texto in EMPRESAS:
-        if texto in selecionadas:
-            await update.message.reply_text(
-                "Esta empresa já está selecionada. Escolha outra ou conclua:",
-                reply_markup=_teclado_multi_empresas(selecionadas),
-            )
-            return MAIS_EMPRESAS
-
-        selecionadas.add(texto)
-        context.user_data["empresas_keys"] = selecionadas
-        nomes = "\n".join(f"• {EMPRESAS[k]['razao_social']}" for k in sorted(selecionadas))
-
-        # Se todas foram selecionadas, avança direto
-        if len(selecionadas) == len(EMPRESAS):
-            context.user_data["empresas"] = [EMPRESAS[k] for k in sorted(selecionadas)]
-            await update.message.reply_text(
-                f"✅ *Todas as empresas selecionadas:*\n{nomes}\n\n"
-                "📝 *Nome / Razão Social do cliente:*",
-                parse_mode="Markdown",
-                reply_markup=ReplyKeyboardRemove(),
-            )
-            return CLIENTE_NOME
-
-        await update.message.reply_text(
-            f"✅ *Selecionadas:*\n{nomes}\n\n"
-            "Adicione outra empresa ou conclua a seleção:",
-            parse_mode="Markdown",
-            reply_markup=_teclado_multi_empresas(selecionadas),
-        )
+    k = query.data.split("_")[1]
+    if k in selecionadas:
+        await query.answer("Esta empresa já foi selecionada.", show_alert=True)
         return MAIS_EMPRESAS
 
-    await update.message.reply_text(
-        "Opção inválida. Selecione um número da lista ou conclua:",
-        reply_markup=_teclado_multi_empresas(selecionadas),
+    selecionadas.add(k)
+    context.user_data["empresas_keys"] = selecionadas
+    nomes = "\n".join(f"• {_ROTULOS[x]}" for x in sorted(selecionadas))
+
+    # Se todas foram selecionadas, avança direto
+    if len(selecionadas) == len(EMPRESAS):
+        context.user_data["empresas"] = [EMPRESAS[x] for x in sorted(selecionadas)]
+        await query.edit_message_text(
+            f"✅ *Todas as empresas selecionadas:*\n{nomes}\n\n📝 Nome / Razão Social do cliente:",
+            parse_mode="Markdown",
+        )
+        return CLIENTE_NOME
+
+    await query.edit_message_text(
+        f"✅ *Selecionadas:*\n{nomes}\n\nAdicione outra empresa ou conclua:",
+        parse_mode="Markdown",
+        reply_markup=_kb_multi_empresas(selecionadas),
     )
     return MAIS_EMPRESAS
 
 
-# ── Dados do cliente ───────────────────────────────────────────────────────────
+# ── Coleta de dados do cliente (texto livre) ───────────────────────────────────
 async def receber_cliente_nome(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.setdefault("cliente", {})["nome"] = update.message.text.strip()
     await update.message.reply_text("📍 *Logradouro* (rua, avenida, etc.):", parse_mode="Markdown")
@@ -359,7 +340,7 @@ async def receber_cliente_doc(update: Update, context: ContextTypes.DEFAULT_TYPE
     return DESCRICAO
 
 
-# ── Dados do contrato ──────────────────────────────────────────────────────────
+# ── Coleta de dados do contrato (texto livre) ──────────────────────────────────
 async def receber_descricao(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.setdefault("contrato", {})["descricao"] = update.message.text.strip()
     await update.message.reply_text(
@@ -371,8 +352,7 @@ async def receber_descricao(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def receber_valor(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["contrato"]["valor"] = update.message.text.strip()
     await update.message.reply_text(
-        "🗓️ *Condições de pagamento*\n\n"
-        "Ex: 3 parcelas mensais de R$ 1.166,67, vencendo todo dia 10:",
+        "🗓️ *Condições de pagamento*\n\nEx: 3 parcelas mensais de R$ 1.166,67, vencendo todo dia 10:",
         parse_mode="Markdown",
     )
     return CONDICOES
@@ -424,31 +404,21 @@ async def receber_data_assinatura(update: Update, context: ContextTypes.DEFAULT_
         "Deseja gerar o contrato?"
     )
     await update.message.reply_text(resumo, parse_mode="Markdown",
-                                    reply_markup=_teclado_sim_nao())
+                                    reply_markup=_kb_confirmar())
     return CONFIRMAR
 
 
+# ── Confirmação (inline) ───────────────────────────────────────────────────────
 async def confirmar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    texto = update.message.text.strip()
+    query = update.callback_query
+    await query.answer()
 
-    if "Cancelar" in texto:
-        await update.message.reply_text(
-            "❌ Contrato cancelado. Use /novo para começar novamente.",
-            reply_markup=ReplyKeyboardRemove(),
-        )
+    if query.data == "conf_n":
+        await query.edit_message_text("❌ Contrato cancelado. Use /novo para começar novamente.")
         context.user_data.clear()
         return ConversationHandler.END
 
-    if "Confirmar" not in texto:
-        await update.message.reply_text(
-            "Por favor, use os botões para confirmar ou cancelar.",
-            reply_markup=_teclado_sim_nao(),
-        )
-        return CONFIRMAR
-
-    await update.message.reply_text(
-        "⏳ Gerando contrato, aguarde...", reply_markup=ReplyKeyboardRemove()
-    )
+    await query.edit_message_text("⏳ Gerando contrato, aguarde...")
 
     emps = context.user_data["empresas"]
     cli = context.user_data["cliente"]
@@ -468,7 +438,7 @@ async def confirmar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 caminho_saida=caminho,
             )
             with open(caminho, "rb") as f:
-                await update.message.reply_document(
+                await query.message.reply_document(
                     document=f,
                     filename=nome_arquivo,
                     caption=(
@@ -479,7 +449,7 @@ async def confirmar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
         except Exception as e:
             logger.exception("Erro ao gerar contrato")
-            await update.message.reply_text(
+            await query.message.reply_text(
                 f"❌ Erro ao gerar o contrato: {e}\n\nTente novamente com /novo."
             )
 
@@ -490,8 +460,7 @@ async def confirmar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancelar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.message.reply_text(
-        "❌ Operação cancelada. Use /novo para iniciar um novo contrato.",
-        reply_markup=ReplyKeyboardRemove(),
+        "❌ Operação cancelada. Use /novo para iniciar um novo contrato."
     )
     return ConversationHandler.END
 
@@ -512,19 +481,19 @@ def main():
 
     app = Application.builder().token(TOKEN).build()
 
-    # Grupo -1: intercepta TODOS os updates antes de qualquer handler
+    # Grupo -1: bloqueia usuários não autorizados antes de qualquer handler
     app.add_handler(TypeHandler(Update, verificar_autorizacao), group=-1)
 
-    # Handlers gerais
     app.add_handler(CommandHandler("meuid", meu_id))
     app.add_handler(CommandHandler("start", start))
 
     conv = ConversationHandler(
         entry_points=[CommandHandler("novo", novo_contrato)],
+        per_message=False,
         states={
-            MODO_EMPRESA:     [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_modo_empresa)],
-            EMPRESA:          [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_empresa)],
-            MAIS_EMPRESAS:    [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_mais_empresas)],
+            MODO_EMPRESA:     [CallbackQueryHandler(receber_modo_empresa, pattern="^modo_")],
+            EMPRESA:          [CallbackQueryHandler(receber_empresa, pattern="^emp_")],
+            MAIS_EMPRESAS:    [CallbackQueryHandler(receber_mais_empresas, pattern="^mais_")],
             CLIENTE_NOME:     [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_cliente_nome)],
             CLIENTE_ENDERECO: [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_cliente_endereco)],
             CLIENTE_NUMERO:   [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_cliente_numero)],
@@ -538,7 +507,7 @@ def main():
             CONDICOES:        [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_condicoes)],
             DATA_TERMINO:     [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_data_termino)],
             DATA_ASSINATURA:  [MessageHandler(filters.TEXT & ~filters.COMMAND, receber_data_assinatura)],
-            CONFIRMAR:        [MessageHandler(filters.TEXT & ~filters.COMMAND, confirmar)],
+            CONFIRMAR:        [CallbackQueryHandler(confirmar, pattern="^conf_")],
         },
         fallbacks=[CommandHandler("cancelar", cancelar)],
         allow_reentry=True,
